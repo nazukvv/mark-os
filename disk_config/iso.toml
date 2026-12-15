@@ -1,7 +1,29 @@
+# Installer ISO config for bootc-image-builder --type bootc-installer
+# (see installer/Containerfile and .github/workflows/build-disk.yml).
+#
+# Keep a user kickstart here: without one, bootc-installer generates a fully
+# unattended kickstart with "clearpart --all" + autopart (wipes the disk).
+# With it, only ostreecontainer + "bootc switch" are generated, so disk
+# selection and "Begin Installation" stay interactive in Anaconda.
+# Never add clearpart/zerombr/autopart/part/ignoredisk here; CI rejects them.
+
+# image-builder 89 hard-codes "inst.text" for bootc-installer; Anaconda applies
+# boot options in order, so this later "inst.graphical" selects the GTK UI.
+# Only the ISO boot entries get it: with a user kickstart it is not written to
+# the installed system's bootloader.
+[customizations.kernel]
+append = "inst.graphical"
+
+# The generated osbuild-base.ks %post runs first and points the system at
+# "ostree-unverified-registry:<payload>"; this %post runs after it and switches
+# the origin to "ostree-image-signed:docker://ghcr.io/nazukvv/mark-os:latest".
+# The image's containers-policy.json (build_files/signing.sh) requires our
+# Cosign signature for that repository; --enforce-container-sigpolicy makes
+# bootc refuse a policy whose default is insecureAcceptAnything.
 [customizations.installer.kickstart]
 contents = """
-%post
-bootc switch --mutate-in-place --transport registry ghcr.io/nazukvv/mark-os:latest
+%post --erroronfail
+bootc switch --mutate-in-place --enforce-container-sigpolicy --transport registry ghcr.io/nazukvv/mark-os:latest
 %end
 """
 

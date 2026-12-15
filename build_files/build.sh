@@ -5,6 +5,9 @@ set -ouex pipefail
 # Copy the contents of system_files/ of the git repo to /
 cp -avf "/ctx/system_files"/. /
 
+# Require a valid Cosign signature for Mark-OS updates (bootc upgrade/switch)
+bash /ctx/signing.sh
+
 ### Install packages
 
 # Packages can be installed from any enabled yum repo on the image.

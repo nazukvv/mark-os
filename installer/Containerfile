@@ -1,0 +1,101 @@
+# Mark-OS installer environment (Anaconda) for an amd64 installer ISO.
+#
+# This image is only the boot/installer environment of the ISO. The system that
+# gets installed is the payload ghcr.io/nazukvv/mark-os:latest (Aurora based),
+# which bootc-image-builder embeds into the ISO via --installer-payload-ref.
+#
+# Built and consumed by .github/workflows/build-disk.yml:
+#   bootc-image-builder build --type bootc-installer \
+#     --installer-payload-ref ghcr.io/nazukvv/mark-os:latest localhost/mark-os-installer:latest
+# Contract checked against image-builder 89.0.0 (bootc-image-builder image) and its
+# upstream test test_build_iso.py::test_bootc_installer_iso_installs.
+#
+# x86_64 only: grub2-pc, grub2-efi-x64* and shim-x64 do not exist for aarch64.
+
+# Must match a Fedora release whose anaconda can deploy the Mark-OS payload.
+ARG FEDORA_VERSION=45
+FROM quay.io/fedora/fedora-bootc:${FEDORA_VERSION}
+
+# RPM signatures: the Fedora repos (in /usr/share/dnf5/repos.d on bootc images)
+# ship gpgcheck=1 with the Fedora keys. Refuse to build unless every enabled repo
+# has package signature checking on in dnf5's effective config, and unless rpm
+# itself enforces signatures (_pkgverify_level all).
+RUN set -eu; \
+    dnf5 --dump-repo-config='*' | awk ' \
+        /^enabled *=/ { en = $3 } \
+        /^pkg_gpgcheck *=/ { if (en == "1") { n++; if ($3 != "1") bad = 1 } } \
+        END { if (n == 0 || bad) { print "ERROR: enabled repo without pkg_gpgcheck=1" > "/dev/stderr"; exit 1 } \
+              print n " enabled repos with pkg_gpgcheck=1" }'; \
+    level="$(rpm --eval '%{_pkgverify_level}')"; \
+    [ "$level" = all ] || { echo "ERROR: rpm _pkgverify_level=$level" >&2; exit 1; }
+
+# Anaconda with the GTK UI (anaconda-gui) for graphical disk selection; the
+# "anaconda" metapackage would pull anaconda-webui on this Fedora identity.
+# The rest are the tools osbuild runs from this image as build root
+# (lorax templates, dracut, squashfs, xorriso, grub2/shim for UEFI + BIOS).
+RUN dnf -y --setopt=pkg_gpgcheck=True install \
+        anaconda-core \
+        anaconda-gui \
+        anaconda-tui \
+        anaconda-dracut \
+        anaconda-install-img-deps \
+        biosdevname \
+        prefixdevname \
+        net-tools \
+        python3-mako \
+        lorax-templates-generic \
+        squashfs-tools \
+        xorriso \
+        isomd5sum \
+        dosfstools \
+        skopeo \
+        efibootmgr \
+        grub2-tools \
+        grub2-tools-extra \
+        grub2-tools-minimal \
+        grub2-efi-x64 \
+        grub2-efi-x64-cdboot \
+        grub2-pc \
+        grub2-pc-modules \
+        shim-x64 \
+        policycoreutils \
+        selinux-policy-targeted \
+        shadow-utils \
+    && dnf clean all
+
+# On bootc images shim/grub2 EFI binaries are only in /usr/lib/efi/*/<ver>/EFI,
+# but org.osbuild.grub2.iso (osbuild 196) copies shim/mm/gcd*.efi from
+# /boot/efi/EFI/<vendor>/ of this build root. Same step as Bazzite's installer
+# and image-builder's ISO docs; then fail early if a needed file is missing.
+RUN set -eu; \
+    mkdir -p /boot/efi/EFI; \
+    for d in /usr/lib/efi/*/*/EFI; do cp -a "$d/." /boot/efi/EFI/; done; \
+    for f in /boot/efi/EFI/fedora/shimx64.efi /boot/efi/EFI/fedora/mmx64.efi \
+             /boot/efi/EFI/fedora/gcdx64.efi /usr/share/grub/unicode.pf2; do \
+        [ -s "$f" ] || { echo "ERROR: missing $f" >&2; exit 1; }; \
+    done; \
+    ls -la /boot/efi/EFI/*
+
+# Every installed RPM (base image + the packages above) must carry an OpenPGP
+# signature; print the signing key IDs for the build log.
+RUN set -eu; \
+    rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH} %{RSAHEADER:pgpsig}\n' > /tmp/rpm-sigs; \
+    unsigned="$(awk '$1 !~ /^gpg-pubkey-/ && $2 == "(none)" {print $1}' /tmp/rpm-sigs)"; \
+    if [ -n "$unsigned" ]; then echo "ERROR: unsigned RPMs:" >&2; echo "$unsigned" >&2; exit 1; fi; \
+    echo "RPM signing keys (count key-id):"; \
+    sed -n 's/.*Key ID \([0-9a-fA-F]*\).*/\1/p' /tmp/rpm-sigs | sort | uniq -c; \
+    rm -f /tmp/rpm-sigs
+
+# bootc base images ship /mnt as a symlink to var/mnt, so Anaconda's target
+# /mnt/sysroot is not a canonical path. Anaconda 45.30 passes it as-is to
+# "systemd-tmpfiles --root=/mnt/sysroot --prefix=/var/home", which exits 73 when
+# --root contains a symlink: the install aborts after the payload deploy, before
+# the bootloader (seen in VMware, 2026-12-14). Fixed upstream in anaconda
+# 2312ca938 ("pass canonical sysroot path to systemd-tmpfiles", 2026-12-11), not
+# in 45.30. Make /mnt a real directory, like Bazzite's installer/build.sh does.
+# /var/mnt stays for the lorax templates.
+RUN set -eu; \
+    rm /mnt; \
+    mkdir -p /mnt /var/mnt; \
+    [ -d /mnt ] && [ ! -L /mnt ] && [ "$(realpath /mnt)" = /mnt ]; \
+    ls -ld /mnt /var/mnt

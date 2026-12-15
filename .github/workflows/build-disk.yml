@@ -27,7 +27,11 @@ env:
   IMAGE_NAME: ${{ github.event.repository.name }} # output of build.yml, keep in sync
   IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}"  # do not edit
   DEFAULT_TAG: "latest"
-  BIB_IMAGE: "quay.io/centos-bootc/bootc-image-builder:latest"
+  # Pinned: the bootc-installer contract (installer/Containerfile, disk_config/iso.toml)
+  # was checked against this build (image-builder 89.0.0, osbuild 196; tag latest on 2026-12-14).
+  BIB_IMAGE: "quay.io/centos-bootc/bootc-image-builder@sha256:b928804ca5b4c221d420ce6c41e30874513175031a14da2226ea0f2f33ccf1e5"
+  # Anaconda installer environment built from installer/Containerfile (never pushed)
+  INSTALLER_IMAGE: "localhost/mark-os-installer:latest"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
@@ -36,11 +40,19 @@ concurrency:
 jobs:
   build:
     name: Build disk images
-    runs-on: ${{ inputs.platform == 'amd64' && 'ubuntu-26.04' || 'ubuntu-26.04-arm' }}
+    # ARM only when arm64 is requested explicitly; pull_request has no inputs and builds amd64.
+    # 24.04: on 26.04 runners osbuild fails to mount container storage
+    # (https://github.com/ublue-os/image-template/issues/269).
+    runs-on: ${{ matrix.platform == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
         disk-type: ["qcow2", "anaconda-iso"]
+        platform: ["${{ inputs.platform == 'arm64' && 'arm64' || 'amd64' }}"]
+        exclude:
+          # The installer ISO is x86_64 only (installer/Containerfile); arm64 builds qcow2.
+          - platform: arm64
+            disk-type: anaconda-iso
     permissions:
       contents: read
       packages: read
@@ -61,7 +73,7 @@ jobs:
           echo "USER_GID=${USER_GID}" >> ${GITHUB_ENV}
 
       - name: Install dependencies
-        if: inputs.platform == 'arm64'
+        if: matrix.platform == 'arm64'
         run: |
           set -x
           sudo apt update -y
@@ -69,35 +81,232 @@ jobs:
             podman
 
       - name: Maximize build space
-        if: inputs.platform != 'arm64'
+        if: matrix.platform != 'arm64'
         uses: ublue-os/remove-unwanted-software@695eb75bc387dbcd9685a8e72d23439d8686cba6
-        with:
-          remove-codeql: true
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build disk images
         id: build
+        if: matrix.disk-type == 'qcow2'
         uses: osbuild/bootc-image-builder-action@8661cd3832544ad68c12dcde8681b13ab0f56a8d # main
         with:
           builder-image: ${{ env.BIB_IMAGE }}
-          config-file: ${{ matrix.disk-type == 'anaconda-iso' && './disk_config/iso.toml' || './disk_config/disk.toml' }}
+          config-file: ./disk_config/disk.toml
           image: ${{ env.IMAGE_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.DEFAULT_TAG }}
           chown: ${{ env.USER_UID }}:${{ env.USER_GID }}
           types: ${{ matrix.disk-type }}
           additional-args: --use-librepo=True
 
+      # The ISO is built with plain podman: the action has no installer-payload-ref
+      # input and wipes /var/lib/containers/storage before building, which would
+      # delete the locally built installer image.
+      - name: Prepare container storage (ISO)
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          # Same storage setup as bootc-image-builder-action (osbuild/bootc-image-builder#446)
+          sudo rm -rf /var/lib/containers/storage
+          sudo mkdir -p /etc/containers
+          printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' \
+            | sudo tee /etc/containers/storage.conf
+          sudo podman version
+
+      - name: Build installer container (ISO)
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          sudo podman build --pull=always --tag "${INSTALLER_IMAGE}" ./installer
+          sudo podman image inspect --format '{{.Id}} {{.Created}}' "${INSTALLER_IMAGE}"
+          sudo podman run --rm "${INSTALLER_IMAGE}" \
+            rpm -q anaconda-core anaconda-gui grub2-efi-x64-cdboot shim-x64 xorriso
+
+      # The ISO embeds the Mark-OS payload from local storage, so verify the Cosign
+      # signature (build.yml, key cosign.pub from this checkout) on the exact digest
+      # that gets stored: resolve the tag once, then fetch that digest with a policy
+      # that only accepts our signature. skopeo verifies and writes in one
+      # containers/image operation; later tag moves in the registry cannot change it.
+      - name: Pull builder and verified Mark-OS payload (ISO)
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          sudo podman pull "${BIB_IMAGE}"
+          REPO="${IMAGE_REGISTRY}/${IMAGE_NAME}"
+          WORK="$(mktemp -d)"
+          # 1. immutable top-level digest the tag points to now (image manifest or index)
+          skopeo inspect --raw "docker://${REPO}:${DEFAULT_TAG}" > "${WORK}/top.json"
+          DIGEST="sha256:$(sha256sum < "${WORK}/top.json" | cut -d' ' -f1)"
+          # mediaType is optional in OCI; an index/manifest list is recognised by .manifests
+          MEDIA="$(jq -r '.mediaType // (if has("manifests") then "index without mediaType" else "manifest without mediaType" end)' "${WORK}/top.json")"
+          case "$(jq -r 'if has("manifests") then "index" else "manifest" end' "${WORK}/top.json")" in
+            index)
+              # cosign signs the pushed digest; for an index that is the index itself,
+              # skopeo then stores only the linux/amd64 instance
+              MANIFEST_DIGEST="$(jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest // empty' "${WORK}/top.json")"
+              [ -n "${MANIFEST_DIGEST}" ] || { echo "::error::no linux/amd64 manifest in ${REPO}@${DIGEST}"; exit 1; }
+              skopeo inspect --raw "docker://${REPO}@${MANIFEST_DIGEST}" > "${WORK}/manifest.json"
+              [ "sha256:$(sha256sum < "${WORK}/manifest.json" | cut -d' ' -f1)" = "${MANIFEST_DIGEST}" ] \
+                || { echo "::error::amd64 manifest does not match ${MANIFEST_DIGEST}"; exit 1; }
+              ;;
+            manifest) MANIFEST_DIGEST="${DIGEST}"; cp "${WORK}/top.json" "${WORK}/manifest.json" ;;
+          esac
+          # the image ID in storage is the config digest named by the (signed) manifest
+          CONFIG_DIGEST="$(jq -r '.config.digest' "${WORK}/manifest.json")"
+          echo "payload ${REPO}:${DEFAULT_TAG} -> ${DIGEST} (${MEDIA}), amd64 manifest ${MANIFEST_DIGEST}, config ${CONFIG_DIGEST}"
+          # 2. job-local policy: only our key, only our repository, everything else rejected
+          jq -n --arg repo "${REPO}" --arg key "${PWD}/cosign.pub" '{
+            default: [{type: "reject"}],
+            transports: {docker: {($repo): [{type: "sigstoreSigned", keyPath: $key,
+              signedIdentity: {type: "matchRepository"}}]}}}' > "${WORK}/policy.json"
+          sudo mkdir -p /etc/containers/registries.d
+          printf 'docker:\n  %s:\n    use-sigstore-attachments: true\n' "${REPO}" \
+            | sudo tee /etc/containers/registries.d/mark-os-payload.yaml > /dev/null
+          # 3. verify the signature of ${DIGEST} and store it under the tag bootc-image-builder uses
+          sudo skopeo --policy "${WORK}/policy.json" copy --preserve-digests \
+            "docker://${REPO}@${DIGEST}" "containers-storage:${REPO}:${DEFAULT_TAG}"
+          IMAGE_ID="$(sudo podman image inspect --format '{{.Id}}' "${REPO}:${DEFAULT_TAG}")"
+          [ "sha256:${IMAGE_ID}" = "${CONFIG_DIGEST}" ] \
+            || { echo "::error::stored payload sha256:${IMAGE_ID} != verified config ${CONFIG_DIGEST}"; exit 1; }
+          sudo podman image inspect --format '{{json .RepoDigests}}' "${REPO}:${DEFAULT_TAG}" \
+            | jq -e --arg d "${REPO}@${DIGEST}" 'index($d) != null' > /dev/null \
+            || { echo "::error::stored payload is not recorded as ${REPO}@${DIGEST}"; exit 1; }
+          {
+            echo "PAYLOAD_DIGEST=${DIGEST}"
+            echo "PAYLOAD_MANIFEST_DIGEST=${MANIFEST_DIGEST}"
+            echo "PAYLOAD_CONFIG_DIGEST=${CONFIG_DIGEST}"
+          } >> "${GITHUB_ENV}"
+          sudo podman images --digests
+
+      # A valid signature does not mean the installed OS verifies its updates: require
+      # the policy from build_files/signing.sh (task 006) inside the verified payload.
+      # The payload is only mounted and read; it is not executed and not pulled again.
+      - name: Check update policy in Mark-OS payload (ISO)
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          REPO="${IMAGE_REGISTRY}/${IMAGE_NAME}"
+          PAYLOAD="${REPO}:${DEFAULT_TAG}"
+          [ "sha256:$(sudo podman image inspect --format '{{.Id}}' "${PAYLOAD}")" = "${PAYLOAD_CONFIG_DIGEST}" ] \
+            || { echo "::error::local ${PAYLOAD} is not the verified payload ${PAYLOAD_CONFIG_DIGEST}"; exit 1; }
+          MNT="$(sudo podman image mount "${PAYLOAD}")"
+          trap 'sudo podman image unmount "${PAYLOAD}" > /dev/null || true' EXIT
+          # python3 + PyYAML from the installer image; no network, payload mounted read-only.
+          # The checker's regression tests run first in the same environment.
+          sudo podman run --rm --network none \
+            --env PYTHONDONTWRITEBYTECODE=1 \
+            --env MARKOS_COSIGN_PUB=/cosign.pub \
+            --volume "${MNT}:/payload:ro" \
+            --volume "${PWD}/cosign.pub:/cosign.pub:ro" \
+            --volume "${PWD}/.github/scripts:/scripts:ro" \
+            "${INSTALLER_IMAGE}" bash -euo pipefail -c '
+              python3 /scripts/test_check_payload_policy.py
+              python3 /scripts/check_payload_policy.py \
+                --root /payload --key /cosign.pub --repo "$1" --tag "$2"' _ "${REPO}" "${DEFAULT_TAG}"
+
+      - name: Build installer ISO
+        id: iso
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          PAYLOAD="${IMAGE_REGISTRY}/${IMAGE_NAME}:${DEFAULT_TAG}"
+          # the local tag must still point to the image verified in the previous step
+          got="sha256:$(sudo podman image inspect --format '{{.Id}}' "${PAYLOAD}")"
+          [ "${got}" = "${PAYLOAD_CONFIG_DIGEST}" ] \
+            || { echo "::error::local ${PAYLOAD} is ${got}, verified ${PAYLOAD_CONFIG_DIGEST}"; exit 1; }
+          echo "packaging verified payload ${PAYLOAD_DIGEST} (config ${PAYLOAD_CONFIG_DIGEST})"
+          mkdir -p "${PWD}/output"
+          # positional image = installer environment, --installer-payload-ref = system to install
+          # --rootfs only feeds bootc-installer's unattended autopart, which the
+          # user kickstart in iso.toml disables; disk layout is chosen in Anaconda.
+          sudo podman run --rm --privileged \
+            --security-opt label=type:unconfined_t \
+            --volume /var/lib/containers/storage:/var/lib/containers/storage \
+            --volume "${PWD}/output:/output" \
+            --volume "${PWD}/disk_config/iso.toml:/config.toml:ro" \
+            "${BIB_IMAGE}" build \
+              --output /output \
+              --chown "${USER_UID}:${USER_GID}" \
+              --use-librepo=True \
+              --type bootc-installer \
+              --rootfs btrfs \
+              --installer-payload-ref "${PAYLOAD}" \
+              "${INSTALLER_IMAGE}"
+          test -s ./output/bootiso/install.iso
+          (cd ./output/bootiso && sha256sum install.iso | tee install.iso.sha256)
+          ls -la ./output ./output/bootiso
+          echo "output-directory=./output" >> "${GITHUB_OUTPUT}"
+
+      - name: Check installer ISO configuration
+        if: matrix.disk-type == 'anaconda-iso'
+        run: |
+          set -euo pipefail
+          PAYLOAD="${IMAGE_REGISTRY}/${IMAGE_NAME}:${DEFAULT_TAG}"
+          mkdir -p "${PWD}/iso-check"
+          # extract kickstarts and grub configs with xorriso from the installer image
+          sudo podman run --rm \
+            --volume "${PWD}/output/bootiso:/iso:ro" \
+            --volume "${PWD}/iso-check:/out" \
+            "${INSTALLER_IMAGE}" bash -euo pipefail -c '
+              xorriso -indev /iso/install.iso -find / -name grub.cfg 2>/dev/null \
+                | tr -d "'"'"'" | grep -E "^/" > /out/grub-paths || true
+              args=(-extract /osbuild.ks /out/osbuild.ks -extract /osbuild-base.ks /out/osbuild-base.ks)
+              i=0
+              while read -r p; do args+=(-extract "$p" "/out/grub-$i.cfg"); i=$((i + 1)); done < /out/grub-paths
+              xorriso -osirrox on -indev /iso/install.iso "${args[@]}"
+              # embedded payload (OCI layout in /container): index -> manifest
+              xorriso -osirrox on -indev /iso/install.iso -extract /container/index.json /out/payload-index.json
+              m="$(python3 -c "import json; d = json.load(open(\"/out/payload-index.json\")); assert len(d[\"manifests\"]) == 1; print(d[\"manifests\"][0][\"digest\"].split(\":\")[1])")"
+              xorriso -osirrox on -indev /iso/install.iso -extract "/container/blobs/sha256/${m}" /out/payload-manifest.json
+              chmod -R a+rX /out'
+          cat iso-check/grub-paths
+          for f in iso-check/osbuild.ks iso-check/osbuild-base.ks iso-check/grub-*.cfg; do
+            echo "::group::${f}"; cat "${f}"; echo "::endgroup::"
+          done
+          fail=0
+          # the ISO must embed exactly the verified image: the OCI copy gets a new manifest
+          # digest (signatures removed), but its config digest is the verified image ID
+          EMBEDDED_CONFIG="$(jq -r '.config.digest' iso-check/payload-manifest.json)"
+          echo "embedded payload config ${EMBEDDED_CONFIG}, verified ${PAYLOAD_CONFIG_DIGEST} from ${PAYLOAD_DIGEST}"
+          [ "${EMBEDDED_CONFIG}" = "${PAYLOAD_CONFIG_DIGEST}" ] \
+            || { echo "::error::ISO payload ${EMBEDDED_CONFIG} is not the verified image ${PAYLOAD_CONFIG_DIGEST}"; fail=1; }
+          # payload, update source and no automatic disk wiping
+          grep -q '^ostreecontainer ' iso-check/osbuild-base.ks || { echo "::error::no ostreecontainer in osbuild-base.ks"; fail=1; }
+          grep -q "bootc switch --mutate-in-place --transport registry ${PAYLOAD}" iso-check/osbuild-base.ks \
+            || { echo "::error::update source ${PAYLOAD} not set in osbuild-base.ks"; fail=1; }
+          grep -q '^%include /run/install/repo/osbuild-base.ks' iso-check/osbuild.ks \
+            || { echo "::error::iso.toml kickstart not used (osbuild.ks)"; fail=1; }
+          # final update source must require the Cosign signature (ostree-image-signed)
+          grep -q "bootc switch --mutate-in-place --enforce-container-sigpolicy --transport registry ${PAYLOAD}" iso-check/osbuild.ks \
+            || { echo "::error::signed update source not set in osbuild.ks"; fail=1; }
+          if grep -En '^[[:space:]]*(clearpart|zerombr|autopart|reqpart|part|logvol|volgroup|raid|ignoredisk)([[:space:]]|$)' \
+              iso-check/osbuild.ks iso-check/osbuild-base.ks; then
+            echo "::error::kickstart contains automatic partitioning/disk wiping"; fail=1
+          fi
+          # graphical installer: inst.graphical must come after the hard-coded inst.text
+          ls iso-check/grub-*.cfg > /dev/null || { echo "::error::no grub.cfg found in ISO"; fail=1; }
+          for f in iso-check/grub-*.cfg; do
+            [ -e "${f}" ] || continue
+            if grep -E '^[[:space:]]*linux' "${f}" | grep -v 'inst.text.*inst.graphical'; then
+              echo "::error::${f}: boot entry without inst.graphical after inst.text"; fail=1
+            fi
+          done
+          exit "${fail}"
+
       - name: Upload disk images and Checksum to Job Artifacts
         if: inputs.upload-to-s3 != true && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.build.outputs.output-directory }}
+          # Unique per matrix job, e.g. mark-os-amd64-anaconda-iso / mark-os-amd64-qcow2,
+          # so the ISO and QCOW2 jobs never overwrite each other.
+          # overwrite only replaces the same job's artifact on a re-run.
+          name: ${{ env.IMAGE_NAME }}-${{ matrix.platform }}-${{ matrix.disk-type }}
+          path: ${{ steps.build.outputs.output-directory || steps.iso.outputs.output-directory }}
           if-no-files-found: error
           retention-days: 0
           compression-level: 0
           overwrite: true
-      
+
       - name: Upload to S3
         if: inputs.upload-to-s3 == true && github.event_name != 'pull_request'
         shell: bash
@@ -108,7 +317,7 @@ jobs:
           RCLONE_CONFIG_S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_S3_REGION: ${{ secrets.S3_REGION }}
           RCLONE_CONFIG_S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          SOURCE_DIR: ${{ steps.build.outputs.output-directory }}
+          SOURCE_DIR: ${{ steps.build.outputs.output-directory || steps.iso.outputs.output-directory }}
         run: |
           sudo apt-get update
           sudo apt-get install -y rclone
